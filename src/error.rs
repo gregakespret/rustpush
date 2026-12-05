@@ -172,8 +172,8 @@ pub enum PushError {
     WrongStep(u32),
     #[error("Decryption Key not found {0}")]
     DecryptionKeyNotFound(String),
-    #[error("Keychain zone {0} has no class key; its TLK share was not received")]
-    ZoneKeyMissing(String),
+    #[error("Keychain zone {zone} has no class key: {reason}")]
+    ZoneKeyMissing { zone: String, reason: ZoneKeyMissingReason },
     #[error("Not in clique!")]
     NotInClique,
     #[error("Missing group photo!")]
@@ -216,4 +216,23 @@ pub enum PushError {
     FailedToAcceptTOS(String),
     #[error("The device you have chosen is invalid! Please choose a different device.")]
     PeerNoShares,
+}
+
+/// Why a keychain zone has no class key. Callers word the two differently: only the first is a
+/// fault in a share we were sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneKeyMissingReason {
+    /// A TLK share for the zone reached us, and we skipped it because it failed its signature check.
+    ShareFailedSignature,
+    /// No usable TLK share for the zone reached us: none was sent, or refetching them failed.
+    NoShare,
+}
+
+impl std::fmt::Display for ZoneKeyMissingReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ShareFailedSignature => "its TLK share failed its signature check",
+            Self::NoShare => "no TLK share for it was received",
+        })
+    }
 }
