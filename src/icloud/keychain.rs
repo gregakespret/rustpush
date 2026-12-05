@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap, HashMap}, io::{Cursor, Read}, ops::Deref, sync::Arc, time::Duration};
+use std::{collections::{BTreeMap, HashMap, HashSet}, io::{Cursor, Read}, ops::Deref, sync::Arc, time::Duration};
 
 use aes_gcm::{AesGcm, Nonce};
 use cloudkit_derive::CloudKitRecord;
@@ -31,7 +31,7 @@ use crate::{TokenProvider, cloudkit::{CreateSubscriptionOperation, DeleteRecordO
 use aes::{cipher::{consts::{U12, U16, U32}, Unsigned}, Aes128, Aes256};
 use sha2::{digest::FixedOutputReset, Digest, Sha256, Sha384};
 use srp::{client::{SrpClient, SrpClientVerifier}, groups::G_2048, server::SrpServer};
-use crate::{aps::APSInterestToken, auth::MobileMeDelegateResponse, cloudkit::{CloudKitClient, CloudKitContainer, CloudKitOpenContainer, CloudKitSession, FetchRecordChangesOperation, FunctionInvokeOperation, ALL_ASSETS}, util::{CompactECKey, base64_decode, base64_decode_checked, base64_encode, bin_deserialize, bin_deserialize_opt_vec, bin_serialize, bin_serialize_opt_vec, decode_hex, decode_uleb128, duration_since_epoch, ec_deserialize_priv, ec_serialize_priv, encode_hex, kdf_ctr_hmac, plist_to_bin, plist_to_string, proto_deserialize, proto_deserialize_opt, proto_serialize, proto_serialize_opt, rfc6637_unwrap_key, NSData, NSDataClass, REQWEST}, APSConnection, APSMessage, IdentityManager, KeyedArchive, OSConfig, PushError};
+use crate::{aps::APSInterestToken, auth::MobileMeDelegateResponse, cloudkit::{CloudKitClient, CloudKitContainer, CloudKitOpenContainer, CloudKitSession, FetchRecordChangesOperation, FunctionInvokeOperation, ALL_ASSETS}, util::{CompactECKey, base64_decode, base64_decode_checked, base64_encode, bin_deserialize, bin_deserialize_opt_vec, bin_serialize, bin_serialize_opt_vec, decode_hex, decode_uleb128, duration_since_epoch, ec_deserialize_priv, ec_serialize_priv, encode_hex, kdf_ctr_hmac, plist_to_bin, plist_to_string, proto_deserialize, proto_deserialize_opt, proto_serialize, proto_serialize_opt, rfc6637_unwrap_key, NSData, NSDataClass, REQWEST}, APSConnection, APSMessage, IdentityManager, KeyedArchive, OSConfig, PushError, ZoneKeyMissingReason};
 
 use backon::{BackoffBuilder, ConstantBuilder, ExponentialBuilder};
 use backon::Retryable;
@@ -1075,6 +1075,13 @@ impl CurrentBottle {
     }
 }
 
+/// What `fetch_shares_for` got: the keys from the shares it could verify, and the zones of the
+/// shares it skipped because they failed their signature check.
+pub struct FetchedTlkShares {
+    pub keys: Vec<CuttlefishSerializedKey>,
+    pub unverified_zones: Vec<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct KeychainClientState {
     pub dsid: String,
@@ -1087,6 +1094,10 @@ pub struct KeychainClientState {
     current_bottle: Option<Vec<u8>>,
     keystore: KeychainKeyStore,
     pub items: HashMap<String, SavedKeychainZone>,
+    // Zones left without a key because the only TLK shares we were sent for them failed their
+    // signature check. Kept so a missing class key can say why (see get_class_key).
+    #[serde(default)]
+    unverified_share_zones: HashSet<String>,
 }
 
 fn escrow_anisette_headers(mut headers: HashMap<String, String>, service_info: String) -> HashMap<String, String> {
@@ -1116,6 +1127,7 @@ impl KeychainClientState {
             current_bottle: None,
             keystore: KeychainKeyStore(vec![]),
             items: HashMap::new(),
+            unverified_share_zones: HashSet::new(),
         })
     }
 
@@ -1133,6 +1145,32 @@ impl KeychainClientState {
             current_bottle: None,
             keystore: KeychainKeyStore(vec![]),
             items: HashMap::new(),
+            unverified_share_zones: HashSet::new(),
+        }
+    }
+
+    // A zone whose TLK share we skipped (it failed its signature check) or were never sent has no
+    // class key, so nothing can be saved into it. That is an error for the caller, not a panic.
+    // The reason matters to the caller: only a skipped share is a signature fault, and a zone with
+    // no share at all may be one Find My never needed.
+    pub fn get_class_key(&self, zone: &str, class: &str) -> Result<&CloudKey, PushError> {
+        self.keystore.get_key(zone, class).ok_or_else(|| PushError::ZoneKeyMissing {
+            zone: zone.to_string(),
+            reason: if self.unverified_share_zones.contains(zone) {
+                ZoneKeyMissingReason::ShareFailedSignature
+            } else {
+                ZoneKeyMissingReason::NoShare
+            },
+        })
+    }
+
+    // Records the zones whose shares fetch_shares_for skipped, unless a share from another peer
+    // already gave the zone a key.
+    fn note_unverified_shares(&mut self, zones: &[String]) {
+        for zone in zones {
+            if !self.keystore.has_zone(zone) {
+                self.unverified_share_zones.insert(zone.clone());
+            }
         }
     }
 
@@ -1361,7 +1399,7 @@ impl<P: AnisetteProvider> KeychainClient<P> {
         let security_container = self.get_security_container().await?;
 
         let mut state = self.state.write().await;
-        let key = state.keystore.get_key(zone, class).expect("Insert class key not found");
+        let key = state.get_class_key(zone, class)?;
 
         let record_zone = security_container.private_zone(zone.to_string());
 
@@ -1428,7 +1466,10 @@ impl<P: AnisetteProvider> KeychainClient<P> {
             let shares = self.fetch_shares_for(state.user_identity.as_ref().unwrap()).await;
             drop(state);
             match shares {
-                Ok(shares) => self.store_keys(&shares).await?,
+                Ok(shares) => {
+                    self.store_keys(&shares.keys).await?;
+                    self.note_unverified_shares(&shares.unverified_zones).await;
+                }
                 // The zones we already hold keys for can still sync.
                 Err(e) if had_keys => warn!("Couldn't refetch TLK shares for a zone without a key: {e}"),
                 Err(e) => return Err(e),
@@ -1965,12 +2006,13 @@ impl<P: AnisetteProvider> KeychainClient<P> {
         (self.update_state)(&state);
     }
 
-    pub async fn fetch_shares_for(&self, user: &KeychainUserIdentity<impl KeystoreDeriveKey>) -> Result<Vec<CuttlefishSerializedKey>, PushError> {
+    pub async fn fetch_shares_for(&self, user: &KeychainUserIdentity<impl KeystoreDeriveKey>) -> Result<FetchedTlkShares, PushError> {
         let response: CuttlefishFetchRecoverableTlkSharesResponse = self.invoke_cuttlefish("fetchRecoverableTLKShares", CuttlefishFetchRecoverableTlkSharesRequest {
             for_peer: Some(user.identifier.clone()),
         }).await?;
 
         let mut keys = vec![];
+        let mut unverified_zones = vec![];
         let mut first_failure = None;
         let state = self.state.read().await;
         for share in response.shares {
@@ -1993,6 +2035,7 @@ impl<P: AnisetteProvider> KeychainClient<P> {
                 let names: Vec<_> = record_fields.iter().filter_map(|f| f.identifier.as_ref()?.name.as_deref()).collect();
                 warn!("Skipping TLK share for {}: it failed its signature check ({e}); record fields {:?}", share.service(), names);
                 first_failure.get_or_insert(e);
+                unverified_zones.push(share.service().to_string());
                 continue;
             }
 
@@ -2032,7 +2075,7 @@ impl<P: AnisetteProvider> KeychainClient<P> {
                 return Err(e);
             }
         }
-        Ok(keys)
+        Ok(FetchedTlkShares { keys, unverified_zones })
     }
 
     pub async fn get_share_tlks(&self) -> Result<Vec<CuttlefishSerializedKey>, PushError> {
@@ -2050,10 +2093,23 @@ impl<P: AnisetteProvider> KeychainClient<P> {
         let mut state = self.state.write().await;
         let access_key = state.get_cloudkey_access_key()?;
         for key in keys {
-            state.keystore.store_key(CloudKey::from_serialized_key(key.clone(), &access_key));
+            let key = CloudKey::from_serialized_key(key.clone(), &access_key);
+            state.unverified_share_zones.remove(&key.zone_name);
+            state.keystore.store_key(key);
         }
         (self.update_state)(&state);
         Ok(())
+    }
+
+    // Separate from store_keys because join_clique stores the escrow path's shares itself; its
+    // caller notes the skipped ones once the join has gone through.
+    async fn note_unverified_shares(&self, zones: &[String]) {
+        if zones.is_empty() {
+            return;
+        }
+        let mut state = self.state.write().await;
+        state.note_unverified_shares(zones);
+        (self.update_state)(&state);
     }
 
     pub fn generate_stable_info(&self, state: &KeychainClientState) -> PeerStableInfo {
@@ -2108,12 +2164,13 @@ impl<P: AnisetteProvider> KeychainClient<P> {
         drop(state);
 
         let shares = self.fetch_shares_for(&other_identity).await?;
-        if shares.is_empty() {
-            return Err(PushError::PeerNoShares)            
+        if shares.keys.is_empty() {
+            return Err(PushError::PeerNoShares)
         }
-        info!("Joining with {} shared keys.", shares.len());
+        info!("Joining with {} shared keys.", shares.keys.len());
 
-        self.join_clique(device_password, &new_identity, Some(voucher), &shares, vec![]).await?;
+        self.join_clique(device_password, &new_identity, Some(voucher), &shares.keys, vec![]).await?;
+        self.note_unverified_shares(&shares.unverified_zones).await;
         Ok(())
     }
 
@@ -2183,7 +2240,8 @@ impl<P: AnisetteProvider> KeychainClient<P> {
             // fetch tlk shares
             let shares = self.fetch_shares_for(state.user_identity.as_ref().unwrap()).await?;
             drop(state);
-            self.store_keys(&shares).await?;
+            self.store_keys(&shares.keys).await?;
+            self.note_unverified_shares(&shares.unverified_zones).await;
         } else {
             drop(state);
             self.store_keys(with_tlk_shares).await?;
@@ -2784,5 +2842,71 @@ mod escrow_identity_tests {
         let service = "<iPhone15,2> <iPhone OS;17.4;21E219> <com.apple.AuthKit/1 (com.apple.sbd/638.100.48)>";
         let result = escrow_anisette_headers(headers, service.into());
         assert_eq!(result["X-Mme-Client-Info"], "<Mac17,4> <macOS;26.5;25F71> <com.apple.AuthKit/1 (com.apple.sbd/638.100.48)>");
+    }
+}
+
+#[cfg(test)]
+mod class_key_tests {
+    use super::*;
+
+    fn state_holding(keys: &[(&str, &str)]) -> KeychainClientState {
+        let mut state = KeychainClientState::new_with_host(
+            "dsid".to_string(),
+            "adsid".to_string(),
+            "https://escrow.invalid".to_string(),
+        );
+        for (zone, class) in keys {
+            state.keystore.store_key(CloudKey {
+                uuid: format!("{zone}/{class}"),
+                zone_name: zone.to_string(),
+                keyclass: class.to_string(),
+                key: EncryptedCloudKey(vec![]),
+            });
+        }
+        state
+    }
+
+    fn missing_reason(state: &KeychainClientState, zone: &str) -> Option<ZoneKeyMissingReason> {
+        match state.get_class_key(zone, "classC") {
+            Err(PushError::ZoneKeyMissing { zone: z, reason }) if z == zone => Some(reason),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_zone_whose_tlk_share_was_skipped_is_an_error_not_a_panic() {
+        // One account's Manatee TLK share failed its signature check, so Manatee had no class
+        // key. Saving the Find My service key into it hit expect("Insert class key not found")
+        // and took the whole export task down.
+        let mut state = state_holding(&[("FindMy", "classC")]);
+        state.note_unverified_shares(&["Manatee".to_string()]);
+        assert_eq!(missing_reason(&state, "Manatee"), Some(ZoneKeyMissingReason::ShareFailedSignature));
+    }
+
+    #[test]
+    fn a_zone_never_shared_is_not_called_a_signature_fault() {
+        // Callers tell the user a signature check failed only for ShareFailedSignature, so a zone
+        // nobody sent a share for must not be reported that way. Other zones' keys must not stand
+        // in for it either.
+        let state = state_holding(&[("FindMy", "classC"), ("Manatee", "classA")]);
+        assert_eq!(missing_reason(&state, "Manatee"), Some(ZoneKeyMissingReason::NoShare));
+    }
+
+    #[test]
+    fn a_share_skipped_from_one_peer_but_verified_from_another_is_not_noted() {
+        // Shares come from every peer; one good share gives the zone its keys, so a missing class
+        // key there is not the skipped share's doing.
+        let mut state = state_holding(&[("Manatee", "tlk")]);
+        state.note_unverified_shares(&["Manatee".to_string()]);
+        assert_eq!(missing_reason(&state, "Manatee"), Some(ZoneKeyMissingReason::NoShare));
+    }
+
+    #[test]
+    fn a_zone_holding_its_class_key_can_be_saved_into() {
+        let state = state_holding(&[("Manatee", "classA"), ("Manatee", "classC")]);
+        assert_eq!(
+            state.get_class_key("Manatee", "classC").unwrap().uuid,
+            "Manatee/classC"
+        );
     }
 }
