@@ -52,7 +52,7 @@ pub use ids::user::{IDSUser, register, IDSUserIdentity, IDSNGMIdentity, PrivateD
 pub use ids::identity_manager::{SendJob, MessageTarget, IdentityManager, KeyCache};
 pub use ids::CertifiedContext;
 pub use auth::{authenticate_apple, login_apple_delegates, authenticate_phone, authenticate_smsless, AuthPhone, LoginDelegate, CircleClientSession, TokenProvider};
-pub use error::PushError;
+pub use error::{PushError, ZoneKeyMissingReason};
 pub use cloudkit_proto;
 pub use cloudkit_derive;
 pub use imessage::name_photo_sharing;

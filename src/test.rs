@@ -6,7 +6,7 @@ use base64::{alphabet::STANDARD, engine::general_purpose};
 use cloudkit_derive::CloudKitRecord;
 use cloudkit_proto::{CloudKitRecord, CloudKitValue, CuttlefishSerializedKey, ZoneRetrieveRequest, base64_encode};
 use hkdf::Hkdf;
-use icloud_auth::{AppleAccount, CodeSentTo, LoginState};
+use icloud_auth::{AppleAccount, LoginState};
 use keystore::{init_keystore, software::{NoEncryptor, SoftwareEncryptor, SoftwareKeystore}};
 use log::{debug, error, info, warn};
 use omnisette::{default_provider, AnisetteHeaders, DefaultAnisetteProvider};
@@ -346,11 +346,11 @@ async fn main() {
         state.users.clone()
     } else {
         // ask console for 2fa code, make sure it is only 6 digits, no extra characters
-        let tfa_closure = |_sent_to: CodeSentTo| {
+        let tfa_closure = |_prompt: icloud_auth::TfaPrompt| {
             println!("Enter 2FA code: ");
             let mut input = String::new();
             std::io::stdin().read_line(&mut input).unwrap();
-            input.trim().to_string()
+            Some(icloud_auth::TfaAnswer::Code(input.trim().to_string()))
         };
         
         let mut account = AppleAccount::new_with_anisette(config.get_gsa_config(&*connection.state.read().await, false), anisette_client.clone()).unwrap();
@@ -433,11 +433,11 @@ async fn main() {
     let conf = (gsa.user.clone(), gsa.pass.as_ref().to_vec());
     let appleid_closure = move || conf.clone();
         // ask console for 2fa code, make sure it is only 6 digits, no extra characters
-        let tfa_closure = |_sent_to: CodeSentTo| {
+        let tfa_closure = |_prompt: icloud_auth::TfaPrompt| {
             println!("Enter 2FA code: ");
             let mut input = String::new();
             std::io::stdin().read_line(&mut input).unwrap();
-            input.trim().to_string()
+            Some(icloud_auth::TfaAnswer::Code(input.trim().to_string()))
         };
 
     let acc = AppleAccount::login(appleid_closure, tfa_closure, 
