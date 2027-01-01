@@ -1095,15 +1095,44 @@ pub struct FetchedTlkShares {
 
 /// What one zone's recoverable shares gave us.
 struct OpenedView {
+    /// Empty unless the zone is usable: a TLK that opens none of its class keys is left out.
     keys: Vec<CuttlefishSerializedKey>,
     /// The first share skipped because its signature didn't verify, if any.
     signature_failure: Option<PushError>,
+    /// The first share that verified but couldn't be opened, if any.
+    open_failure: Option<PushError>,
+}
+
+/// Opens the shares of every zone. A zone we can't open is no reason to lose the others, so an error
+/// comes back only when no zone gave a key.
+fn open_recoverable_views(views: &[CuttlefishRecoverableTlkShare], peers: &HashMap<String, EncodedPeer>, encryption_key: &impl KeystoreDeriveKey) -> Result<FetchedTlkShares, PushError> {
+    let mut keys = vec![];
+    let mut unverified_zones = vec![];
+    let mut signature_failure = None;
+    let mut open_failure = None;
+    for view in views {
+        let opened = open_recoverable_view(view, peers, encryption_key);
+        if opened.keys.is_empty() && opened.signature_failure.is_some() {
+            unverified_zones.push(view.service().to_string());
+        }
+        signature_failure = signature_failure.or(opened.signature_failure);
+        open_failure = open_failure.or(opened.open_failure);
+        keys.extend(opened.keys);
+    }
+
+    // With nothing usable, the error says more than an empty list would.
+    if keys.is_empty() {
+        if let Some(e) = signature_failure.or(open_failure) {
+            return Err(e);
+        }
+    }
+    Ok(FetchedTlkShares { keys, unverified_zones })
 }
 
 /// Opens every TLK share Apple sent for one zone, and unwraps the zone's class keys with them.
 /// A zone can have several shares, for instance from different peers. Like CKKS, each is checked on
 /// its own, and one we can't use is skipped: it must not cost us the zone's other shares.
-fn open_recoverable_view(view: &CuttlefishRecoverableTlkShare, peers: &HashMap<String, EncodedPeer>, encryption_key: &impl KeystoreDeriveKey) -> Result<OpenedView, PushError> {
+fn open_recoverable_view(view: &CuttlefishRecoverableTlkShare, peers: &HashMap<String, EncodedPeer>, encryption_key: &impl KeystoreDeriveKey) -> OpenedView {
     let mut tlks: Vec<CuttlefishSerializedKey> = vec![];
     let mut signature_failure = None;
     let mut open_failure = None;
@@ -1129,6 +1158,9 @@ fn open_recoverable_view(view: &CuttlefishRecoverableTlkShare, peers: &HashMap<S
         }
 
         match item.open(encryption_key) {
+            // Our own joins share the class keys too. Those can be older than the zone's viewkeys, and
+            // would replace them in the key store.
+            Ok(key) if key.keyclass() != "tlk" => {},
             // Several peers usually share the same TLK.
             Ok(tlk) => if !tlks.iter().any(|known| known.uuid == tlk.uuid) {
                 tlks.push(tlk);
@@ -1141,10 +1173,7 @@ fn open_recoverable_view(view: &CuttlefishRecoverableTlkShare, peers: &HashMap<S
     }
 
     if tlks.is_empty() {
-        return match open_failure {
-            Some(e) => Err(e),
-            None => Ok(OpenedView { keys: vec![], signature_failure }),
-        };
+        return OpenedView { keys: vec![], signature_failure, open_failure };
     }
 
     let mut keys = vec![];
@@ -1168,11 +1197,16 @@ fn open_recoverable_view(view: &CuttlefishRecoverableTlkShare, peers: &HashMap<S
             let current = tlks.remove(idx);
             tlks.push(current);
         }
+        // Only replaced TLKs. Keeping one would make the zone look like it has its keys, and
+        // sync_keychain would never ask for the shares again.
+        if keys.is_empty() && (viewkeys.class_a.is_some() || viewkeys.class_b.is_some()) {
+            tlks.clear();
+        }
     } else {
         warn!("Missing viewkeys!");
     }
     keys.extend(tlks);
-    Ok(OpenedView { keys, signature_failure })
+    OpenedView { keys, signature_failure, open_failure }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2104,28 +2138,8 @@ impl<P: AnisetteProvider> KeychainClient<P> {
             for_peer: Some(user.identifier.clone()),
         }).await?;
 
-        let mut keys = vec![];
-        let mut unverified_zones = vec![];
-        let mut first_failure = None;
         let state = self.state.read().await;
-        for view in &response.shares {
-            let opened = open_recoverable_view(view, &state.state, &user.encryption_key)?;
-            if let Some(e) = opened.signature_failure {
-                if opened.keys.is_empty() {
-                    unverified_zones.push(view.service().to_string());
-                }
-                first_failure.get_or_insert(e);
-            }
-            keys.extend(opened.keys);
-        }
-
-        // With nothing verified, the signature error says more than an empty list would.
-        if keys.is_empty() {
-            if let Some(e) = first_failure {
-                return Err(e);
-            }
-        }
-        Ok(FetchedTlkShares { keys, unverified_zones })
+        open_recoverable_views(&response.shares, &state.state, &user.encryption_key)
     }
 
     pub async fn get_share_tlks(&self) -> Result<Vec<CuttlefishSerializedKey>, PushError> {
@@ -3014,7 +3028,7 @@ mod recoverable_view_tests {
     }
 
     fn open(view: &CuttlefishRecoverableTlkShare, peers: &[&Peer], me: &Peer) -> OpenedView {
-        open_recoverable_view(view, &known(peers), &me.identity.encryption_key).unwrap()
+        open_recoverable_view(view, &known(peers), &me.identity.encryption_key)
     }
 
     fn classes(opened: &OpenedView) -> Vec<(&str, &str)> {
@@ -3058,6 +3072,49 @@ mod recoverable_view_tests {
         let opened = open(&view(&tlk, &[bad.clone(), bad]), &[&mac], &me);
         assert!(opened.keys.is_empty());
         assert!(matches!(opened.signature_failure, Some(PushError::BadMsg)));
+    }
+
+    #[test]
+    fn a_zone_with_only_a_replaced_tlk_gives_no_key() {
+        // The old TLK opens none of the class keys. Storing it would mark the zone as done, so the
+        // current TLK's share would never be asked for again.
+        let (me, mac, phone) = (peer(), peer(), peer());
+        let (old, current) = (tlk("tlk-0", 0), tlk("tlk-1", 1));
+        let zone = view(&current, &[share(&mac, &me, &old, None), tampered(share(&phone, &me, &current, None))]);
+        let (known, key) = (known(&[&mac, &phone]), &me.identity.encryption_key);
+
+        assert!(open_recoverable_view(&zone, &known, key).keys.is_empty());
+        // Next to a usable zone it is reported as unverified, not silently counted as opened.
+        let mut good = view(&current, &[share(&mac, &me, &current, None)]);
+        good.service = Some("Manatee".to_string());
+        assert_eq!(open_recoverable_views(&[zone, good], &known, key).unwrap().unverified_zones, ["FindMy"]);
+    }
+
+    #[test]
+    fn class_keys_shared_by_our_own_joins_do_not_replace_the_current_ones() {
+        // join_clique shares every key it holds, class keys included. After the zone rolls, those
+        // are out of date, and the key store keeps the last key it is given per class.
+        let (me, mac) = (peer(), peer());
+        let current = tlk("tlk-1", 1);
+        let old_class_a = CuttlefishSerializedKey { keyclass: Some("classA".to_string()), ..tlk("classA-old", 9) };
+        let view = view(&current, &[share(&mac, &me, &current, None), share(&me, &me, &old_class_a, None)]);
+        assert_eq!(classes(&open(&view, &[&mac, &me], &me)), ALL_KEYS);
+    }
+
+    #[test]
+    fn a_zone_that_cannot_be_opened_does_not_cost_the_other_zones() {
+        // Signed correctly, but wrapped for somebody else's key, so it verifies and doesn't decrypt.
+        let (me, mac, other) = (peer(), peer(), peer());
+        let tlk = tlk("tlk-1", 1);
+        let unopenable = view(&tlk, &[share(&mac, &other, &tlk, None)]);
+        let mut good = view(&tlk, &[share(&mac, &me, &tlk, None)]);
+        good.service = Some("Manatee".to_string());
+        let (known, key) = (known(&[&mac]), &me.identity.encryption_key);
+
+        let fetched = open_recoverable_views(&[unopenable.clone(), good], &known, key).unwrap();
+        assert_eq!(fetched.keys.len(), ALL_KEYS.len());
+        assert!(fetched.unverified_zones.is_empty());
+        assert!(matches!(open_recoverable_views(&[unopenable], &known, key), Err(PushError::AESGCMError)));
     }
 
     #[test]
