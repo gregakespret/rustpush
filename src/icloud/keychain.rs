@@ -2,7 +2,7 @@ use std::{collections::{BTreeMap, HashMap, HashSet}, io::{Cursor, Read}, ops::De
 
 use aes_gcm::{AesGcm, Nonce};
 use cloudkit_derive::CloudKitRecord;
-use cloudkit_proto::{Bottle, CloudKitRecord, CreateSubscriptionRequest, CuttlefishChange, CuttlefishChanges, CuttlefishEstablshRequest, CuttlefishFetchChangesRequest, CuttlefishFetchChangesResponse, CuttlefishFetchRecoverableTlkSharesRequest, CuttlefishFetchRecoverableTlkSharesResponse, CuttlefishFetchViableBottleRequest, CuttlefishFetchViableBottleResponse, CuttlefishJoinWithVoucherRequest, CuttlefishJoinWithVoucherResponse, CuttlefishPeer, CuttlefishResetRequest, CuttlefishResetResponse, CuttlefishSerializedKey, CuttlefishUpdateTrustRequest, CuttlefishUpdateTrustResponse, EscrowData, EscrowMeta, FunctionInvokeResponse, Identifier, OtBottle, OtInternalBottle, OtPrivateKey, PeerDynamicInfo, PeerPermanentInfo, PeerStableInfo, Record, RecordZoneIdentifier, ResponseOperation, SignedInfo, Subscription, TlkShare, ViewKeys, Voucher, ot_bottle::OtAuthenticatedCiphertext, record::{Field, Reference, reference}, request_operation::header::{ContainerEnvironment, IsolationLevel}, response_operation, view_keys::ViewKey};
+use cloudkit_proto::{Bottle, CloudKitRecord, CreateSubscriptionRequest, CuttlefishChange, CuttlefishChanges, CuttlefishEstablshRequest, CuttlefishFetchChangesRequest, CuttlefishFetchChangesResponse, CuttlefishFetchRecoverableTlkSharesRequest, CuttlefishFetchRecoverableTlkSharesResponse, CuttlefishFetchViableBottleRequest, CuttlefishFetchViableBottleResponse, CuttlefishJoinWithVoucherRequest, CuttlefishJoinWithVoucherResponse, CuttlefishPeer, CuttlefishRecoverableTlkShare, CuttlefishResetRequest, CuttlefishResetResponse, CuttlefishSerializedKey, CuttlefishUpdateTrustRequest, CuttlefishUpdateTrustResponse, EscrowData, EscrowMeta, FunctionInvokeResponse, Identifier, OtBottle, OtInternalBottle, OtPrivateKey, PeerDynamicInfo, PeerPermanentInfo, PeerStableInfo, Record, RecordZoneIdentifier, ResponseOperation, SignedInfo, Subscription, TlkShare, ViewKeys, Voucher, ot_bottle::OtAuthenticatedCiphertext, record::{Field, Reference, reference}, request_operation::header::{ContainerEnvironment, IsolationLevel}, response_operation, view_keys::ViewKey};
 use deku::{DekuContainerWrite, DekuRead, DekuUpdate, DekuWrite};
 use hkdf::Hkdf;
 use icloud_auth::AppleAccount;
@@ -281,6 +281,12 @@ impl CuttlefishTlkShare {
         }
         data
     }
+
+    fn open(&self, encryption_key: &impl KeystoreDeriveKey) -> Result<CuttlefishSerializedKey, PushError> {
+        let decoded = KeyedArchive::expand(&base64_decode(&self.wrappedkey))?;
+        let wrapped: IESCiphertext = plist::from_value(&plist::to_value(&decoded)?)?;
+        Ok(CuttlefishSerializedKey::decode(Cursor::new(&wrapped.decrypt(encryption_key)?))?)
+    }
 }
 
 /// How CKKS serializes a record field it doesn't know, both in -[CKKSTLKShare dataForSigning:] and in
@@ -399,9 +405,14 @@ pub struct SivKey(pub Vec<u8>);
 
 impl SivKey {
     pub fn decrypt(&self, payload: &[u8]) -> Vec<u8> {
-        let mut cipher = CmacSiv::<Aes256>::new_from_slice(&self.0).unwrap();
+        self.try_decrypt(payload).unwrap()
+    }
 
-        cipher.decrypt::<&[&[u8]; 0], &&[u8]>(&[], payload).unwrap()
+    /// None when this isn't the key the payload was encrypted with.
+    fn try_decrypt(&self, payload: &[u8]) -> Option<Vec<u8>> {
+        let mut cipher = CmacSiv::<Aes256>::new_from_slice(&self.0).ok()?;
+
+        cipher.decrypt::<&[&[u8]; 0], &&[u8]>(&[], payload).ok()
     }
 
     pub fn encrypt(&self, payload: &[u8]) -> Vec<u8> {
@@ -1080,6 +1091,88 @@ impl CurrentBottle {
 pub struct FetchedTlkShares {
     pub keys: Vec<CuttlefishSerializedKey>,
     pub unverified_zones: Vec<String>,
+}
+
+/// What one zone's recoverable shares gave us.
+struct OpenedView {
+    keys: Vec<CuttlefishSerializedKey>,
+    /// The first share skipped because its signature didn't verify, if any.
+    signature_failure: Option<PushError>,
+}
+
+/// Opens every TLK share Apple sent for one zone, and unwraps the zone's class keys with them.
+/// A zone can have several shares, for instance from different peers. Like CKKS, each is checked on
+/// its own, and one we can't use is skipped: it must not cost us the zone's other shares.
+fn open_recoverable_view(view: &CuttlefishRecoverableTlkShare, peers: &HashMap<String, EncodedPeer>, encryption_key: &impl KeystoreDeriveKey) -> Result<OpenedView, PushError> {
+    let mut tlks: Vec<CuttlefishSerializedKey> = vec![];
+    let mut signature_failure = None;
+    let mut open_failure = None;
+
+    info!("Entering on key {}", view.service());
+    if view.share.is_empty() {
+        warn!("Missing key!");
+    }
+    for share_record in &view.share {
+        let record_fields = &share_record.inner.as_ref().unwrap().record_field;
+        let item = CuttlefishTlkShare::from_record(record_fields);
+
+        let Some(sending_peer) = peers.get(&item.sender) else {
+            warn!("missing sender {} in state! {:?}", item.sender, peers.keys().collect::<Vec<_>>());
+            continue
+        };
+        if let Err(e) = sending_peer.verify_signature_dig(MessageDigest::sha256(), &item.data_for_signing(record_fields), &base64_decode(&item.signature)) {
+            // Names only: the values are key material. The names show which field a mismatch came from.
+            let names: Vec<_> = record_fields.iter().filter_map(|f| f.identifier.as_ref()?.name.as_deref()).collect();
+            warn!("Skipping TLK share for {}: it failed its signature check ({e}); record fields {:?}", view.service(), names);
+            signature_failure.get_or_insert(e);
+            continue;
+        }
+
+        match item.open(encryption_key) {
+            // Several peers usually share the same TLK.
+            Ok(tlk) => if !tlks.iter().any(|known| known.uuid == tlk.uuid) {
+                tlks.push(tlk);
+            },
+            Err(e) => {
+                warn!("Skipping TLK share for {}: it verified but couldn't be opened ({e})", view.service());
+                open_failure.get_or_insert(e);
+            }
+        }
+    }
+
+    if tlks.is_empty() {
+        return match open_failure {
+            Some(e) => Err(e),
+            None => Ok(OpenedView { keys: vec![], signature_failure }),
+        };
+    }
+
+    let mut keys = vec![];
+    if let Some(viewkeys) = &view.viewkeys {
+        for key in [&viewkeys.class_a, &viewkeys.class_b].into_iter().flatten() {
+            let record = key.inner.as_ref().unwrap();
+            let key2 = CuttlefishSyncKey::from_record(&record.record_field);
+            let wrapped = base64_decode(&key2.wrappedkey);
+            // A zone that rolled its TLK can still have shares of the old one, which doesn't open these.
+            let Some((idx, rawkey)) = tlks.iter().enumerate().find_map(|(idx, tlk)| Some((idx, SivKey(tlk.key().to_vec()).try_decrypt(&wrapped)?))) else {
+                warn!("No TLK we hold for {} opens its {} key", view.service(), key2.class);
+                continue;
+            };
+            keys.push(CuttlefishSerializedKey {
+                uuid: Some(record.record_identifier.as_ref().unwrap().value.as_ref().unwrap().name().to_string()),
+                zone_name: tlks[idx].zone_name.clone(),
+                keyclass: Some(key2.class),
+                key: Some(rawkey),
+            });
+            // The key store keeps the last TLK it is given for a zone, so the one in use goes last.
+            let current = tlks.remove(idx);
+            tlks.push(current);
+        }
+    } else {
+        warn!("Missing viewkeys!");
+    }
+    keys.extend(tlks);
+    Ok(OpenedView { keys, signature_failure })
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2015,58 +2108,15 @@ impl<P: AnisetteProvider> KeychainClient<P> {
         let mut unverified_zones = vec![];
         let mut first_failure = None;
         let state = self.state.read().await;
-        for share in response.shares {
-            info!("Entering on key {}", share.service());
-            let Some(share_record) = &share.share else {
-                warn!("Missing key!");
-                continue;
-            };
-            let record_fields = &share_record.inner.as_ref().unwrap().record_field;
-            let item = CuttlefishTlkShare::from_record(record_fields);
-
-            let Some(sending_peer) = state.state.get(&item.sender) else {  
-                warn!("missing sender {} in state! {:?}", item.sender, state.state.keys().collect::<Vec<_>>());
-                continue
-            };
-            // Like CKKS, leave a share we can't verify untrusted and carry on: one bad share
-            // shouldn't throw away the TLKs for every other zone.
-            if let Err(e) = sending_peer.verify_signature_dig(MessageDigest::sha256(), &item.data_for_signing(record_fields), &base64_decode(&item.signature)) {
-                // Names only: the values are key material. The names show which field a mismatch came from.
-                let names: Vec<_> = record_fields.iter().filter_map(|f| f.identifier.as_ref()?.name.as_deref()).collect();
-                warn!("Skipping TLK share for {}: it failed its signature check ({e}); record fields {:?}", share.service(), names);
+        for view in &response.shares {
+            let opened = open_recoverable_view(view, &state.state, &user.encryption_key)?;
+            if let Some(e) = opened.signature_failure {
+                if opened.keys.is_empty() {
+                    unverified_zones.push(view.service().to_string());
+                }
                 first_failure.get_or_insert(e);
-                unverified_zones.push(share.service().to_string());
-                continue;
             }
-
-
-            let decoded = KeyedArchive::expand(&base64_decode(&item.wrappedkey))?;
-            let wrapped: IESCiphertext = plist::from_value(&plist::to_value(&decoded)?)?;
-            let decrypted = wrapped.decrypt(&user.encryption_key)?;
-
-            let result = CuttlefishSerializedKey::decode(Cursor::new(&decrypted))?;
-            let result_key = SivKey(result.key().to_vec());
-
-            let Some(viewkeys) = &share.viewkeys else {
-                keys.push(result);
-                warn!("Missing viewkeys!");
-                continue;
-            };
-            let items = [&viewkeys.class_a, &viewkeys.class_b];
-            for key in items {
-                let Some(key) = key else { continue };
-                let key2 = CuttlefishSyncKey::from_record(&key.inner.as_ref().unwrap().record_field);
-                let rawkey = result_key.decrypt(&base64_decode(&key2.wrappedkey));
-                keys.push(CuttlefishSerializedKey {
-                    uuid: Some(key.inner.as_ref().unwrap().record_identifier.as_ref().unwrap().value.as_ref().unwrap().name().to_string()), 
-                    zone_name: result.zone_name.clone(),
-                    keyclass: Some(key2.class), 
-                    key: Some(rawkey),
-                });
-            }
-
-            
-            keys.push(result);
+            keys.extend(opened.keys);
         }
 
         // With nothing verified, the signature error says more than an empty list would.
@@ -2807,6 +2857,222 @@ mod tlkshare_signing_tests {
             ("n", 0xffff_ffff_ffff_fffeu64.to_le_bytes().to_vec()),
         ].map(|(k, v)| (k.to_string(), v)));
         assert_eq!(item.authenticated_data_v2("item-uuid", &fields), expected);
+    }
+}
+
+#[cfg(test)]
+mod recoverable_view_tests {
+    use super::*;
+    use cloudkit_proto::{CuttlefishRecord, CuttlefishRecoverableViewKeys, RecordIdentifier, record::field::{Identifier as FieldIdentifier, Value as CkValue}};
+
+    // Apple lists every share of a zone (`view.tlkShares` in TrustedPeersHelper's Container.swift).
+    // Read as a single message, protobuf merges them: the record then holds each known field twice,
+    // and the signature is checked against a mix of two shares. These tests go through the wire
+    // bytes because that merge happens in the decoder.
+
+    struct Peer {
+        identity: KeychainUserIdentity<SoftEcKey>,
+        encoded: EncodedPeer,
+    }
+
+    fn p384() -> EcKey<Private> {
+        EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap()
+    }
+
+    fn sign(key: &EcKey<Private>, digest: MessageDigest, data: &[u8]) -> Vec<u8> {
+        let key = PKey::from_ec_key(key.clone()).unwrap();
+        let mut signer = Signer::new(digest, &key).unwrap();
+        signer.update(data).unwrap();
+        signer.sign_to_vec().unwrap()
+    }
+
+    fn peer() -> Peer {
+        let (signing, encryption) = (p384(), p384());
+        let info = PeerPermanentInfo {
+            signing_key: Some(signing.public_key_to_der().unwrap()),
+            encryption_key: Some(encryption.public_key_to_der().unwrap()),
+            ..Default::default()
+        }.encode_to_vec();
+        let signature = sign(&signing, MessageDigest::sha384(), &[b"TPPB.PeerPermanentInfo", &info[..]].concat());
+        let identifier = format!("SHA256:{}", base64_encode(&sha256(&[&info[..], &signature[..]].concat())));
+        let info = SignedInfo { info: Some(info), signature: Some(signature) };
+        Peer {
+            encoded: EncodedPeer(CuttlefishPeer { hash: Some(identifier.clone()), permanent_info: Some(info.clone()), ..Default::default() }),
+            identity: KeychainUserIdentity {
+                identifier,
+                info,
+                signing_key: SoftEcKey(signing),
+                encryption_key: SoftEcKey(encryption),
+                current_state: Default::default(),
+            },
+        }
+    }
+
+    fn known(peers: &[&Peer]) -> HashMap<String, EncodedPeer> {
+        peers.iter().map(|p| (p.identity.identifier.clone(), p.encoded.clone())).collect()
+    }
+
+    fn tlk(uuid: &str, byte: u8) -> CuttlefishSerializedKey {
+        CuttlefishSerializedKey {
+            uuid: Some(uuid.to_string()),
+            zone_name: Some("FindMy".to_string()),
+            keyclass: Some("tlk".to_string()),
+            key: Some(vec![byte; 64]),
+        }
+    }
+
+    fn field(name: &str, value: CkValue) -> Field {
+        Field { identifier: Some(FieldIdentifier { name: Some(name.to_string()) }), value: Some(value) }
+    }
+
+    fn string(s: &str) -> CkValue {
+        CkValue { string_value: Some(s.to_string()), ..Default::default() }
+    }
+
+    fn int(i: i64) -> CkValue {
+        CkValue { signed_value: Some(i), ..Default::default() }
+    }
+
+    fn record(name: &str, record_field: Vec<Field>) -> CuttlefishRecord {
+        CuttlefishRecord {
+            inner: Some(Record {
+                record_identifier: Some(RecordIdentifier {
+                    value: Some(Identifier { name: Some(name.to_string()), ..Default::default() }),
+                    ..Default::default()
+                }),
+                record_field,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// `proof` is the extra field newer devices add, signed after the known ones.
+    fn share(from: &Peer, to: &Peer, tlk: &CuttlefishSerializedKey, proof: Option<&[u8]>) -> CuttlefishRecord {
+        let to_key = to.encoded.get_encryption_key().unwrap();
+        let ciphertext = IESCiphertext::new(&to_key, &tlk.encode_to_vec()).unwrap();
+        let raw: HashMap<String, Value> = plist::from_value(&plist::to_value(&ciphertext).unwrap()).unwrap();
+        let wrapped = plist_to_bin(&KeyedArchive::archive(raw).unwrap()).unwrap();
+
+        // Built by hand from -[CKKSTLKShare dataForSigning:], not with our data_for_signing.
+        let signed = [
+            &1u64.to_le_bytes()[..],
+            to.identity.identifier.as_bytes(),
+            from.identity.identifier.as_bytes(),
+            &wrapped,
+            &4u64.to_le_bytes()[..],
+            &1u64.to_le_bytes()[..],
+            &0u64.to_le_bytes()[..],
+            proof.unwrap_or_default(),
+        ].concat();
+        let mut fields = vec![
+            field("version", int(1)),
+            field("receiver", string(&to.identity.identifier)),
+            field("sender", string(&from.identity.identifier)),
+            field("wrappedkey", string(&base64_encode(&wrapped))),
+            field("curve", int(4)),
+            field("epoch", int(1)),
+            field("poisoned", int(0)),
+            field("signature", string(&base64_encode(&sign(&from.identity.signing_key.0, MessageDigest::sha256(), &signed)))),
+        ];
+        if let Some(proof) = proof {
+            fields.push(field("tlkOwnershipProof", CkValue { bytes_value: Some(proof.to_vec()), ..Default::default() }));
+        }
+        record("share", fields)
+    }
+
+    fn tampered(mut share: CuttlefishRecord) -> CuttlefishRecord {
+        for f in &mut share.inner.as_mut().unwrap().record_field {
+            if f.identifier.as_ref().unwrap().name() == "epoch" {
+                f.value = Some(int(2));
+            }
+        }
+        share
+    }
+
+    fn class_key(class: &str, wrapped_by: &CuttlefishSerializedKey, raw: &[u8]) -> CuttlefishRecord {
+        record(class, vec![
+            field("class", string(class)),
+            field("wrappedkey", string(&base64_encode(&SivKey(wrapped_by.key().to_vec()).encrypt(raw)))),
+        ])
+    }
+
+    /// Decodes a zone the way it arrives, with one field 3 per share.
+    fn view(current: &CuttlefishSerializedKey, shares: &[CuttlefishRecord]) -> CuttlefishRecoverableTlkShare {
+        let mut wire = CuttlefishRecoverableTlkShare {
+            service: Some("FindMy".to_string()),
+            viewkeys: Some(CuttlefishRecoverableViewKeys {
+                tlk: None,
+                class_a: Some(class_key("classA", current, &[0xA; 64])),
+                class_b: Some(class_key("classC", current, &[0xC; 64])),
+            }),
+            ..Default::default()
+        }.encode_to_vec();
+        for share in shares {
+            prost::encoding::message::encode(3, share, &mut wire);
+        }
+        CuttlefishRecoverableTlkShare::decode(&wire[..]).unwrap()
+    }
+
+    fn open(view: &CuttlefishRecoverableTlkShare, peers: &[&Peer], me: &Peer) -> OpenedView {
+        open_recoverable_view(view, &known(peers), &me.identity.encryption_key).unwrap()
+    }
+
+    fn classes(opened: &OpenedView) -> Vec<(&str, &str)> {
+        opened.keys.iter().map(|k| (k.keyclass(), k.uuid())).collect()
+    }
+
+    const ALL_KEYS: [(&str, &str); 3] = [("classA", "classA"), ("classC", "classC"), ("tlk", "tlk-1")];
+
+    #[test]
+    fn two_peers_sharing_one_zone_are_checked_separately() {
+        // The shape every failing account logged: one share with tlkOwnershipProof, one without.
+        // Both are valid, so the zone opens, and the TLK they both carry is kept once.
+        let (me, mac, phone) = (peer(), peer(), peer());
+        let tlk = tlk("tlk-1", 1);
+        let view = view(&tlk, &[share(&mac, &me, &tlk, Some(b"proof")), share(&phone, &me, &tlk, None)]);
+
+        let opened = open(&view, &[&mac, &phone], &me);
+        assert!(opened.signature_failure.is_none());
+        assert_eq!(classes(&opened), ALL_KEYS);
+    }
+
+    #[test]
+    fn one_good_share_opens_the_zone_whatever_the_other_is() {
+        // Whichever comes first: a share from a peer that left the circle, or with a bad
+        // signature, is no reason to lose the zone.
+        let (me, mac, gone) = (peer(), peer(), peer());
+        let tlk = tlk("tlk-1", 1);
+        let good = share(&mac, &me, &tlk, None);
+        for bad in [share(&gone, &me, &tlk, None), tampered(share(&mac, &me, &tlk, None))] {
+            for shares in [[good.clone(), bad.clone()], [bad.clone(), good.clone()]] {
+                assert_eq!(classes(&open(&view(&tlk, &shares), &[&mac], &me)), ALL_KEYS);
+            }
+        }
+    }
+
+    #[test]
+    fn a_zone_with_only_bad_signatures_gives_no_key_and_says_why() {
+        let (me, mac) = (peer(), peer());
+        let tlk = tlk("tlk-1", 1);
+        let bad = tampered(share(&mac, &me, &tlk, None));
+        let opened = open(&view(&tlk, &[bad.clone(), bad]), &[&mac], &me);
+        assert!(opened.keys.is_empty());
+        assert!(matches!(opened.signature_failure, Some(PushError::BadMsg)));
+    }
+
+    #[test]
+    fn a_share_of_a_replaced_tlk_does_not_stand_in_for_the_current_one() {
+        // The class keys are wrapped with the current TLK only, and the key store keeps the last
+        // TLK it is given for a zone.
+        let (me, mac, phone) = (peer(), peer(), peer());
+        let (old, current) = (tlk("tlk-0", 0), tlk("tlk-1", 1));
+        let (from_mac, from_phone) = (share(&mac, &me, &old, None), share(&phone, &me, &current, None));
+        for shares in [[from_mac.clone(), from_phone.clone()], [from_phone.clone(), from_mac.clone()]] {
+            assert_eq!(
+                classes(&open(&view(&current, &shares), &[&mac, &phone], &me)),
+                [("classA", "classA"), ("classC", "classC"), ("tlk", "tlk-0"), ("tlk", "tlk-1")]
+            );
+        }
     }
 }
 

@@ -432,7 +432,8 @@ message RequestOperation {
   message CuttlefishRecoverableTlkShare {
     optional string service = 1;
     optional CuttlefishRecoverableViewKeys viewkeys = 2;
-    optional CuttlefishRecord share = 3;
+    // A zone can have several. As `optional`, protobuf merges them into one broken record.
+    repeated CuttlefishRecord share = 3;
   }
 
   message CuttlefishSerializedKey {
